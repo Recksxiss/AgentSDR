@@ -1,0 +1,165 @@
+# Elo Sales — stack enxuta (PostgreSQL + elo-core + app AgentSDR).
+#
+# Compatível com Oracle Cloud ARM64 (Ampere A1) e AMD64, e com Dokploy.
+# São apenas 3 containers: não há Redis, Kubernetes nem microserviços extras.
+#
+# Uso local:
+#   cp .env.elo.example .env.elo
+#   # edite .env.elo (principalmente POSTGRES_PASSWORD e os segredos)
+#   docker compose -f docker-compose.elo.yml --env-file .env.elo up -d --build
+#
+# Em produção, por padrão:
+#   ELO_SIMULATION_MODE=true       (nenhuma ação externa real é executada)
+#   ELO_AUTO_SEND_ENABLED=false    (nenhum envio automático)
+# Só desligue esses kill switches depois de validar o fluxo em produção.
+#
+# Guia completo: docs/elo-sales/02-deploy-dokploy-arm64.md
+
+name: elo-sales
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agentsdr
+      POSTGRES_USER: agentsdr
+      # Somente letras e números: o valor entra na DATABASE_URL.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo de ambiente}
+    volumes:
+      - elo-db-data:/var/lib/postgresql
+    # Sem porta publicada: apenas os containers da rede interna alcançam o banco.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentsdr -d agentsdr"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    # Limites para VPS pequena/ARM64 (ajuste conforme a instância).
+    mem_limit: 512m
+    cpus: 1.0
+    logging: *default-logging
+
+  elo-core:
+    build:
+      context: ./services/elo-core
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Sem porta publicada: o app fala com o elo-core pela rede interna.
+    expose:
+      - "8080"
+    environment:
+      # Banco compartilhado com o app; as migrações do Elo usam _elo_migrations.
+      DATABASE_URL: postgres://agentsdr:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo de ambiente}@db:5432/agentsdr
+      ELO_BIND_ADDR: 0.0.0.0:8080
+      ELO_MIGRATIONS_DIR: /app/migrations
+      ELO_INTERNAL_SECRET: ${ELO_INTERNAL_SECRET:-}
+      ELO_DB_MAX_CONNECTIONS: ${ELO_DB_MAX_CONNECTIONS:-6}
+
+      # Kill switches: seguros por padrão (simulação, sem envio automático).
+      ELO_SIMULATION_MODE: ${ELO_SIMULATION_MODE:-true}
+      ELO_AUTO_SEND_ENABLED: ${ELO_AUTO_SEND_ENABLED:-false}
+
+      # Provedores de IA (prioridade: Groq -> Cloudflare Workers AI -> OpenAI-compatível).
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      CLOUDFLARE_AI_API_TOKEN: ${CLOUDFLARE_AI_API_TOKEN:-}
+      CLOUDFLARE_AI_MODEL: ${CLOUDFLARE_AI_MODEL:-@cf/openai/gpt-oss-20b}
+      OPENAI_COMPAT_BASE_URL: ${OPENAI_COMPAT_BASE_URL:-}
+      OPENAI_COMPAT_API_KEY: ${OPENAI_COMPAT_API_KEY:-}
+      OPENAI_COMPAT_MODEL: ${OPENAI_COMPAT_MODEL:-openai/gpt-oss-20b}
+      AI_DAILY_TOKEN_LIMIT: ${AI_DAILY_TOKEN_LIMIT:-500000}
+      AI_DAILY_COST_LIMIT_USD: ${AI_DAILY_COST_LIMIT_USD:-5.0}
+
+      # Fontes de prospecção.
+      BIGQUERY_PROJECT_ID: ${BIGQUERY_PROJECT_ID:-}
+      BIGQUERY_CREDENTIALS_JSON: ${BIGQUERY_CREDENTIALS_JSON:-}
+      BIGQUERY_MAX_BYTES_BILLED: ${BIGQUERY_MAX_BYTES_BILLED:-104857600}
+      BIGQUERY_DAILY_QUERY_LIMIT: ${BIGQUERY_DAILY_QUERY_LIMIT:-50}
+      BRASILAPI_BASE_URL: ${BRASILAPI_BASE_URL:-https://brasilapi.com.br/api}
+      CNPJ_PUBLIC_BASE_URL: ${CNPJ_PUBLIC_BASE_URL:-}
+
+      # Comunicação.
+      WHATSAPP_CLOUD_API_TOKEN: ${WHATSAPP_CLOUD_API_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      EMAIL_SMTP_HOST: ${EMAIL_SMTP_HOST:-}
+      EMAIL_SMTP_PORT: ${EMAIL_SMTP_PORT:-587}
+      EMAIL_SMTP_USER: ${EMAIL_SMTP_USER:-}
+      EMAIL_SMTP_PASS: ${EMAIL_SMTP_PASS:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
+
+      RUST_LOG: ${RUST_LOG:-info,elo_core=info}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    # Limites enxutos para VPS ARM64 (elo-core é um binário Rust pequeno).
+    mem_limit: 384m
+    cpus: 0.75
+    logging: *default-logging
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      # Origem pública, sem barra no final. Em Dokploy, use https://seu-dominio.
+      # O entrypoint deriva BETTER_AUTH_URL/NEXT_PUBLIC_APP_URL/OPENROUTER_SITE_URL
+      # de APP_URL quando não definidos explicitamente abaixo.
+      APP_URL: ${APP_URL:-http://localhost:${PORT:-3000}}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-}
+      NEXT_PUBLIC_APP_URL: ${NEXT_PUBLIC_APP_URL:-}
+
+      # Segredos do AgentSDR (gere com: openssl rand -hex 32).
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Defina BETTER_AUTH_SECRET no arquivo de ambiente}
+      INTEGRATION_CREDENTIALS_KEY: ${INTEGRATION_CREDENTIALS_KEY:?Defina INTEGRATION_CREDENTIALS_KEY no arquivo de ambiente}
+      UNSUBSCRIBE_SECRET: ${UNSUBSCRIBE_SECRET:?Defina UNSUBSCRIBE_SECRET no arquivo de ambiente}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo de ambiente}
+
+      # Banco embutido (serviço db). O entrypoint também aceita só POSTGRES_PASSWORD.
+      DATABASE_URL: postgres://agentsdr:${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo de ambiente}@db:5432/agentsdr
+      DATABASE_SSL: disable
+      DB_POOL_MAX: ${DB_POOL_MAX:-8}
+
+      # Autenticação / e-mail de convite e reset (opcional).
+      AUTH_SIGNUP: ${AUTH_SIGNUP:-invite-only}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      AUTH_EMAIL_FROM: ${AUTH_EMAIL_FROM:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+
+      # Integração com o núcleo Elo (mesmo segredo compartilhado nos dois lados).
+      ELO_CORE_URL: http://elo-core:8080
+      ELO_INTERNAL_SECRET: ${ELO_INTERNAL_SECRET:-}
+      ELO_SIMULATION_MODE: ${ELO_SIMULATION_MODE:-true}
+      ELO_AUTO_SEND_ENABLED: ${ELO_AUTO_SEND_ENABLED:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+      elo-core:
+        condition: service_healthy
+    mem_limit: 1g
+    cpus: 1.5
+    logging: *default-logging
+
+volumes:
+  # Volume nomeado fixo: sobrevive a redeploys e facilita o backup/restore.
+  elo-db-data:
+    name: elo-db-data

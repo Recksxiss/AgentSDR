@@ -1,0 +1,64 @@
+[package]
+name = "elo-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Elo Sales core engine in Rust — prospecting, AI agent orchestration, tool execution, and follow-up scheduling."
+
+[dependencies]
+# Web & async runtime
+axum = { version = "0.8", features = ["multipart", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace", "timeout"] }
+
+# Database (PostgreSQL, persistent queue via FOR UPDATE SKIP LOCKED, no Redis)
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "uuid",
+    "chrono",
+    "json",
+    "migrate",
+] }
+
+# HTTP client for Groq, Cloudflare Workers AI, OpenAI-compatible APIs, BigQuery, BrasilAPI, WhatsApp Cloud API, webhooks
+reqwest = { version = "0.12", default-features = false, features = [
+    "rustls-tls",
+    "json",
+    "multipart",
+] }
+
+# Serialization & schemas
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Types, IDs, time
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Error handling & config
+anyhow = "1"
+thiserror = "2"
+dotenvy = "0.15"
+
+# Security & idempotency
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+subtle = "2"
+
+# Import CSV & XLSX (pure Rust, ARM64/AMD64 friendly)
+csv = "1"
+calamine = "0.26"
+
+# Structured logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
