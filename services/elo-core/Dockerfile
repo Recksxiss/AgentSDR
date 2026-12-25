@@ -1,7 +1,7 @@
 # Multi-stage Dockerfile for Elo Core (ARM64 + AMD64 compatible)
 # Targets minimal CPU/RAM footprint on Oracle Cloud ARM64 + Dokploy.
 
-FROM rust:1.86-alpine AS builder
+FROM rust:alpine AS builder
 WORKDIR /app
 
 RUN apk add --no-cache musl-dev build-base perl pkgconfig
