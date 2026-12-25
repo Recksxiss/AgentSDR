@@ -21,6 +21,7 @@ sqlx = { version = "0.8", default-features = false, features = [
     "chrono",
     "json",
     "migrate",
+    "derive",
 ] }
 
 # HTTP client for Groq, Cloudflare Workers AI, OpenAI-compatible APIs, BigQuery, BrasilAPI, WhatsApp Cloud API, webhooks
