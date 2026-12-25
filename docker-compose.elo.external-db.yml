@@ -1,0 +1,108 @@
+# Elo Sales — Stack enxuta para Dokploy (Oracle ARM64 + AMD64) SEM banco local.
+# Banco PostgreSQL hospedado externamente (ex.: Neon / neon.tech).
+#
+# Apenas 2 containers no servidor:
+#   1. elo-core (Rust / Axum — aplica automaticamente as migrações elo_* no Neon)
+#   2. app      (Next.js / AgentSDR — cria as tabelas upstream se o banco estiver vazio)
+#
+# IMPORTANTE (Neon):
+#   - Use a connection string DIRETA (sem "-pooler") com ?sslmode=require para
+#     compatibilidade total com migrações DDL, SQLx e LISTEN/prepared statements.
+#   - Deixe DATABASE_SSL vazio para manter TLS ativo.
+
+name: elo-sales
+
+services:
+  elo-core:
+    build:
+      context: ./services/elo-core
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      ELO_BIND_ADDR: 0.0.0.0:8080
+      ELO_MIGRATIONS_DIR: /app/migrations
+      DATABASE_URL: ${DATABASE_URL:?Defina DATABASE_URL do Neon com ?sslmode=require}
+      ELO_DB_MAX_CONNECTIONS: ${ELO_DB_MAX_CONNECTIONS:-4}
+      ELO_INTERNAL_SECRET: ${ELO_INTERNAL_SECRET:?Defina ELO_INTERNAL_SECRET}
+
+      # Kill switches seguros por padrão
+      ELO_SIMULATION_MODE: ${ELO_SIMULATION_MODE:-true}
+      ELO_AUTO_SEND_ENABLED: ${ELO_AUTO_SEND_ENABLED:-false}
+      ELO_WORKER_ENABLED: ${ELO_WORKER_ENABLED:-true}
+      ELO_WORKER_POLL_MS: ${ELO_WORKER_POLL_MS:-1500}
+      ELO_WORKER_CONCURRENCY: ${ELO_WORKER_CONCURRENCY:-2}
+      ELO_STALE_LOCK_SECONDS: ${ELO_STALE_LOCK_SECONDS:-300}
+
+      # IA (Groq -> Cloudflare Workers AI -> OpenAI-compatible)
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
+      CLOUDFLARE_ACCOUNT_ID: ${CLOUDFLARE_ACCOUNT_ID:-}
+      CLOUDFLARE_AI_API_TOKEN: ${CLOUDFLARE_AI_API_TOKEN:-}
+      CLOUDFLARE_AI_MODEL: ${CLOUDFLARE_AI_MODEL:-@cf/openai/gpt-oss-20b}
+      OPENAI_COMPAT_BASE_URL: ${OPENAI_COMPAT_BASE_URL:-}
+      OPENAI_COMPAT_API_KEY: ${OPENAI_COMPAT_API_KEY:-}
+      OPENAI_COMPAT_MODEL: ${OPENAI_COMPAT_MODEL:-openai/gpt-oss-20b}
+      AI_DAILY_TOKEN_LIMIT: ${AI_DAILY_TOKEN_LIMIT:-500000}
+      AI_DAILY_COST_LIMIT_USD: ${AI_DAILY_COST_LIMIT_USD:-5.0}
+
+      # Prospecção (BigQuery + BrasilAPI)
+      BIGQUERY_PROJECT_ID: ${BIGQUERY_PROJECT_ID:-}
+      BIGQUERY_CREDENTIALS_JSON: ${BIGQUERY_CREDENTIALS_JSON:-}
+      BIGQUERY_ACCESS_TOKEN: ${BIGQUERY_ACCESS_TOKEN:-}
+      BIGQUERY_MAX_BYTES_BILLED: ${BIGQUERY_MAX_BYTES_BILLED:-104857600}
+      BIGQUERY_DAILY_QUERY_LIMIT: ${BIGQUERY_DAILY_QUERY_LIMIT:-50}
+      BRASILAPI_BASE_URL: ${BRASILAPI_BASE_URL:-https://brasilapi.com.br/api}
+      CNPJ_PUBLIC_BASE_URL: ${CNPJ_PUBLIC_BASE_URL:-}
+
+      # Comunicação
+      WHATSAPP_CLOUD_API_TOKEN: ${WHATSAPP_CLOUD_API_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
+      RUST_LOG: ${RUST_LOG:-info,elo_core=info}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 384M
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      APP_URL: ${APP_URL:?Defina APP_URL (ex: https://elo.seudominio.com)}
+      DATABASE_URL: ${DATABASE_URL:?Defina DATABASE_URL do Neon com ?sslmode=require}
+      # Vazio = TLS obrigatório (exigido pelo Neon)
+      DATABASE_SSL: ${DATABASE_SSL:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-6}
+
+      # Segredos Better Auth / AgentSDR
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?Defina BETTER_AUTH_SECRET}
+      INTEGRATION_CREDENTIALS_KEY: ${INTEGRATION_CREDENTIALS_KEY:?Defina INTEGRATION_CREDENTIALS_KEY}
+      UNSUBSCRIBE_SECRET: ${UNSUBSCRIBE_SECRET:?Defina UNSUBSCRIBE_SECRET}
+      AUTH_SIGNUP: ${AUTH_SIGNUP:-invite-only}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      AUTH_EMAIL_FROM: ${AUTH_EMAIL_FROM:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+
+      # Ponte para o Elo Core (Rust)
+      ELO_CORE_URL: http://elo-core:8080
+      ELO_INTERNAL_SECRET: ${ELO_INTERNAL_SECRET:?Defina ELO_INTERNAL_SECRET}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1G
