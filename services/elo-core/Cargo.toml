@@ -51,7 +51,7 @@ subtle = "2"
 
 # Import CSV & XLSX (pure Rust, ARM64/AMD64 friendly)
 csv = "1"
-calamine = "0.26"
+calamine = "0.41"
 
 # Structured logging
 tracing = "0.1"
