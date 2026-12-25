@@ -467,7 +467,7 @@ pub async fn schedule_followup(
             context_hint, draft_message, idempotency_key
         )
         VALUES ($1, $2, $3, 'pending', $4, $5, $6, $7)
-        ON CONFLICT (idempotency_key) DO UPDATE SET
+        ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL DO UPDATE SET
             context_hint = COALESCE(EXCLUDED.context_hint, elo_followups.context_hint),
             draft_message = COALESCE(EXCLUDED.draft_message, elo_followups.draft_message),
             updated_at = NOW()
