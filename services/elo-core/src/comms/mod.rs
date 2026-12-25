@@ -621,3 +621,85 @@ pub async fn run_background_worker(
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendDecision {
+    BlockedOptOut,
+    SaveDraftNeedsApproval,
+    Simulate,
+    DispatchExternal,
+}
+
+/// Pure policy function deciding how an outbound message must be handled.
+pub fn decide_send_action(
+    is_blocked: bool,
+    autonomy_mode: &str,
+    global_auto_send_enabled: bool,
+    global_simulation_mode: bool,
+    org_simulation_mode: bool,
+    channel: &str,
+    human_approved: bool,
+) -> SendDecision {
+    if is_blocked {
+        return SendDecision::BlockedOptOut;
+    }
+    let manual_required = autonomy_mode == "manual" || !global_auto_send_enabled;
+    if manual_required && !human_approved {
+        return SendDecision::SaveDraftNeedsApproval;
+    }
+    if global_simulation_mode || org_simulation_mode || channel == "simulation" {
+        return SendDecision::Simulate;
+    }
+    SendDecision::DispatchExternal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_signature_is_deterministic_hex_sha256() {
+        let sig1 = sign_hmac_sha256("elo-secret", "{\"ok\":true}");
+        let sig2 = sign_hmac_sha256("elo-secret", "{\"ok\":true}");
+        let sig3 = sign_hmac_sha256("other-secret", "{\"ok\":true}");
+        assert_eq!(sig1, sig2);
+        assert_ne!(sig1, sig3);
+        assert_eq!(sig1.len(), 64);
+    }
+
+    #[test]
+    fn send_policy_blocks_optout_even_when_auto_and_approved() {
+        assert_eq!(
+            decide_send_action(true, "auto", true, false, false, "whatsapp", true),
+            SendDecision::BlockedOptOut
+        );
+    }
+
+    #[test]
+    fn send_policy_forces_draft_in_manual_or_when_auto_disabled() {
+        assert_eq!(
+            decide_send_action(false, "manual", true, false, false, "whatsapp", false),
+            SendDecision::SaveDraftNeedsApproval
+        );
+        assert_eq!(
+            decide_send_action(false, "auto", false, false, false, "whatsapp", false),
+            SendDecision::SaveDraftNeedsApproval
+        );
+    }
+
+    #[test]
+    fn send_policy_simulates_by_default_and_dispatches_only_when_unlocked() {
+        assert_eq!(
+            decide_send_action(false, "auto", true, true, false, "whatsapp", true),
+            SendDecision::Simulate
+        );
+        assert_eq!(
+            decide_send_action(false, "auto", true, false, true, "whatsapp", true),
+            SendDecision::Simulate
+        );
+        assert_eq!(
+            decide_send_action(false, "auto", true, false, false, "whatsapp", true),
+            SendDecision::DispatchExternal
+        );
+    }
+}

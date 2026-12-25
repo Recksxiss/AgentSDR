@@ -15,9 +15,31 @@ on:
 jobs:
   rust-check-and-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: elo_test
+          POSTGRES_USER: elo
+          POSTGRES_PASSWORD: elo_test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U elo -d elo_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     defaults:
       run:
         working-directory: services/elo-core
+    env:
+      DATABASE_URL: postgres://elo:elo_test_password@127.0.0.1:5432/elo_test
+      ELO_INTERNAL_SECRET: ci-internal-secret-123456
+      ELO_BIND_ADDR: 127.0.0.1:8080
+      ELO_MIGRATIONS_DIR: migrations
+      ELO_SIMULATION_MODE: "true"
+      ELO_AUTO_SEND_ENABLED: "false"
+      ELO_WORKER_ENABLED: "true"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,3 +57,103 @@ jobs:
 
       - name: Run unit tests
         run: cargo test --bins
+
+      - name: E2E workflow & sending simulation test (Postgres 18)
+        run: |
+          set -euo pipefail
+          cargo build
+          ./target/debug/elo-core &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8080/ready > /dev/null; then break; fi
+            sleep 1
+          done
+
+          AUTH=(-H "X-Elo-Internal-Secret: $ELO_INTERNAL_SECRET" -H "X-Elo-Organization-Id: org-ci" -H "Content-Type: application/json")
+
+          echo "=== 1. Health & Ready ==="
+          curl -sf http://127.0.0.1:8080/health | tee /dev/stderr | grep -q '"simulation_mode":true'
+          curl -sf http://127.0.0.1:8080/ready | tee /dev/stderr | grep -q '"database":"up"'
+
+          echo "=== 2. Config IA ==="
+          curl -sf -X PUT "${AUTH[@]}" http://127.0.0.1:8080/api/v1/config \
+            -d '{"autonomy_mode":"semi_auto","primary_model":"openai/gpt-oss-20b","max_message_chars":180,"simulation_mode":true}' \
+            | grep -q '"primary_model":"openai/gpt-oss-20b"'
+
+          echo "=== 3. Knowledge Base ==="
+          curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/knowledge \
+            -d '{"title":"Sobre o Elo (CI)","category":"produto","content":"Aplicativo para corretores organizarem leads e acompanharem clientes.","verified":true}' \
+            | grep -q '"verified":true'
+
+          echo "=== 4. Lead PJ + Deduplicação + Lead PF (autônomo) ==="
+          LEAD_PJ=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/leads \
+            -d '{"person_type":"pj","company_name":"Imobiliária Horizonte","full_name":"Carlos Mendes","cnpj":"12.345.678/0001-90","cnae":"6821801","city":"São Paulo","state":"SP","whatsapp":"5511999990001","email":"carlos@horizonte.test","registration_status":"ATIVA","source":"manual"}' \
+            | jq -r '.lead.id')
+          LEAD_PJ_DUP=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/leads \
+            -d '{"person_type":"pj","cnpj":"12345678000190","source":"csv"}' \
+            | jq -r '.lead.id')
+          test "$LEAD_PJ" = "$LEAD_PJ_DUP"
+          echo "Deduplicação OK: $LEAD_PJ == $LEAD_PJ_DUP"
+
+          LEAD_PF=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/leads \
+            -d '{"person_type":"pf","full_name":"Ana Paula Corretora","creci":"99887 F","state":"RJ","city":"Rio de Janeiro","whatsapp":"5521988880002","source":"csv"}' \
+            | jq -r '.lead.id')
+          test -n "$LEAD_PF"
+          echo "Lead PF autônomo OK: $LEAD_PF"
+
+          echo "=== 5. Qualificação determinística ==="
+          SCORE=$(curl -sf -X POST "${AUTH[@]}" "http://127.0.0.1:8080/api/v1/leads/$LEAD_PJ/qualify" | jq -r '.qualification.score')
+          echo "Score PJ: $SCORE"
+          test "$SCORE" -ge 70
+
+          echo "=== 6. Execução do Agente SDR (simulação + tool calls reais) ==="
+          curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/agent/run \
+            -d "{\"lead_id\":\"$LEAD_PJ\"}" | tee /dev/stderr | grep -q '"provider":"simulation"'
+
+          echo "=== 7. Rascunho SDR (<= 180 chars) ==="
+          DRAFT_CHARS=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/messages/draft \
+            -d "{\"lead_id\":\"$LEAD_PJ\",\"goal\":\"primeiro contato\"}" | jq -r '.draft.chars')
+          echo "Draft chars: $DRAFT_CHARS"
+          test "$DRAFT_CHARS" -le 180
+
+          echo "=== 8. Envio simulado + Idempotência ==="
+          MSG1=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/messages/send \
+            -d "{\"lead_id\":\"$LEAD_PJ\",\"channel\":\"whatsapp\",\"body\":\"Olá Carlos! Teste simulado. Como você organiza seus leads hoje?\",\"idempotency_key\":\"ci-idem-001\",\"human_approved\":true}" \
+            | jq -r '.outcome.message.id + ":" + (.outcome.simulated | tostring)')
+          MSG2=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/messages/send \
+            -d "{\"lead_id\":\"$LEAD_PJ\",\"channel\":\"whatsapp\",\"body\":\"Olá Carlos! Teste simulado. Como você organiza seus leads hoje?\",\"idempotency_key\":\"ci-idem-001\",\"human_approved\":true}" \
+            | jq -r '.outcome.message.id + ":" + (.outcome.simulated | tostring)')
+          test "$MSG1" = "$MSG2"
+          echo "Envio simulado + idempotência OK: $MSG1"
+
+          echo "=== 9. Follow-up contextualizado ==="
+          FU_ID=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/followups \
+            -d "{\"lead_id\":\"$LEAD_PJ\",\"hours_from_now\":24,\"channel\":\"whatsapp\",\"context_hint\":\"aguardando resposta\"}" \
+            | jq -r '.followup_id')
+          test -n "$FU_ID"
+          curl -sf "${AUTH[@]}" http://127.0.0.1:8080/api/v1/followups | grep -q "$FU_ID"
+          echo "Follow-up OK: $FU_ID"
+
+          echo "=== 10. Opt-out LGPD + Bloqueio de envio + Cancelamento de follow-up ==="
+          curl -sf -X POST "${AUTH[@]}" "http://127.0.0.1:8080/api/v1/leads/$LEAD_PJ/optout" \
+            -d '{"reason":"teste LGPD CI"}' | grep -q '"opted_out":true'
+          BLOCKED=$(curl -sf -X POST "${AUTH[@]}" http://127.0.0.1:8080/api/v1/messages/send \
+            -d "{\"lead_id\":\"$LEAD_PJ\",\"channel\":\"whatsapp\",\"body\":\"Nova tentativa\",\"idempotency_key\":\"ci-idem-002\",\"human_approved\":true}" \
+            | jq -r '.outcome.blocked')
+          test "$BLOCKED" = "true"
+          FU_STATUS=$(curl -sf "${AUTH[@]}" http://127.0.0.1:8080/api/v1/followups | jq -r ".followups[] | select(.id==\"$FU_ID\") | .status")
+          test "$FU_STATUS" = "cancelled"
+          echo "LGPD bloqueio + cancelamento de follow-up OK!"
+
+          echo "=== 11. Auditoria de ferramentas & Métricas ==="
+          TOOLS_COUNT=$(curl -sf "${AUTH[@]}" http://127.0.0.1:8080/api/v1/agent/tools | jq -r '.tools | length')
+          test "$TOOLS_COUNT" -eq 13
+          AUDIT_COUNT=$(curl -sf "${AUTH[@]}" http://127.0.0.1:8080/api/v1/agent/tools | jq -r '.audit_logs | length')
+          echo "Tools: $TOOLS_COUNT | Audit logs: $AUDIT_COUNT"
+          test "$AUDIT_COUNT" -ge 3
+
+          curl -sf "${AUTH[@]}" http://127.0.0.1:8080/api/v1/dashboard/metrics | tee /dev/stderr | grep -q '"total_leads":2'
+          curl -sf http://127.0.0.1:8080/metrics | grep -q 'elo_leads_total 2'
+          echo "=== TODOS OS FLUXOS E ENVIOS E2E PASSARAM! ==="
