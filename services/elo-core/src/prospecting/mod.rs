@@ -286,10 +286,166 @@ pub struct BigQuerySearchParams {
     pub limit: i64,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default = "default_save_leads")]
+    pub save_leads: bool,
 }
 
 fn default_limit() -> i64 {
     25
+}
+
+fn default_save_leads() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceAccountKey {
+    client_email: String,
+    private_key: String,
+    #[serde(default = "default_token_uri")]
+    token_uri: String,
+    project_id: Option<String>,
+}
+
+fn default_token_uri() -> String {
+    "https://oauth2.googleapis.com/token".to_string()
+}
+
+#[derive(Debug, Serialize)]
+struct GoogleJwtClaims<'a> {
+    iss: &'a str,
+    scope: &'a str,
+    aud: &'a str,
+    iat: i64,
+    exp: i64,
+}
+
+async fn resolve_bigquery_auth(
+    http: &reqwest::Client,
+    config: &Config,
+) -> AppResult<(String, String)> {
+    if let Some(ref sa_json) = config.bigquery_credentials_json {
+        let sa: ServiceAccountKey = serde_json::from_str(sa_json)
+            .map_err(|e| AppError::BadRequest(format!("BIGQUERY_CREDENTIALS_JSON inválido: {e}")))?;
+        let project_id = config
+            .bigquery_project_id
+            .clone()
+            .or(sa.project_id)
+            .ok_or_else(|| AppError::BadRequest("BIGQUERY_PROJECT_ID não configurado".to_string()))?;
+
+        let now = Utc::now().timestamp();
+        let claims = GoogleJwtClaims {
+            iss: &sa.client_email,
+            scope: "https://www.googleapis.com/auth/bigquery.readonly",
+            aud: &sa.token_uri,
+            iat: now,
+            exp: now + 3600,
+        };
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(sa.private_key.as_bytes())
+            .map_err(|e| AppError::BadRequest(format!("chave privada RSA inválida: {e}")))?;
+        let assertion = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+            &claims,
+            &key,
+        )
+        .map_err(|e| AppError::internal(format!("falha ao assinar JWT do Google: {e}")))?;
+
+        let resp = http
+            .post(&sa.token_uri)
+            .form(&[
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                ("assertion", assertion.as_str()),
+            ])
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AppError::internal(format!(
+                "OAuth2 Google falhou (HTTP {status}): {text}"
+            )));
+        }
+        let body: Value = resp.json().await?;
+        let token = body["access_token"]
+            .as_str()
+            .ok_or_else(|| AppError::internal("resposta OAuth2 Google sem access_token"))?
+            .to_string();
+        return Ok((project_id, token));
+    }
+
+    let project_id = config
+        .bigquery_project_id
+        .clone()
+        .ok_or_else(|| AppError::BadRequest("BIGQUERY_PROJECT_ID não configurado".to_string()))?;
+    let token = config.bigquery_access_token.clone().ok_or_else(|| {
+        AppError::BadRequest(
+            "configure BIGQUERY_CREDENTIALS_JSON (recomendado) ou BIGQUERY_ACCESS_TOKEN"
+                .to_string(),
+        )
+    })?;
+    Ok((project_id, token))
+}
+
+/// Converts BigQuery REST `schema.fields` + `rows[].f[].v` into normalized `NewLeadInput` items.
+pub fn parse_bigquery_rows(data: &Value) -> Vec<NewLeadInput> {
+    let Some(fields) = data["schema"]["fields"].as_array() else {
+        return Vec::new();
+    };
+    let Some(rows) = data["rows"].as_array() else {
+        return Vec::new();
+    };
+
+    let names: Vec<String> = fields
+        .iter()
+        .map(|f| f["name"].as_str().unwrap_or("").to_lowercase())
+        .collect();
+
+    rows.iter()
+        .filter_map(|row| {
+            let cells = row["f"].as_array()?;
+            let get = |col: &str| -> Option<String> {
+                let idx = names.iter().position(|n| n == col)?;
+                let v = cells.get(idx)?.get("v")?;
+                match v {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { None } else { Some(t.to_string()) }
+                    }
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                }
+            };
+
+            let cnpj = get("cnpj")?;
+            let razao = get("razao_social");
+            let fantasia = get("nome_fantasia");
+            let status_code = get("situacao_cadastral");
+            let registration_status = status_code.as_deref().map(|s| match s {
+                "2" | "02" => "ATIVA".to_string(),
+                other => other.to_string(),
+            });
+
+            Some(NewLeadInput {
+                person_type: Some("pj".to_string()),
+                full_name: None,
+                company_name: fantasia.or(razao),
+                cnpj: Some(cnpj),
+                cpf: None,
+                creci: None,
+                cnae: get("cnae_fiscal_principal"),
+                city: get("id_municipio"),
+                state: get("sigla_uf"),
+                neighborhood: None,
+                email: get("email"),
+                phone: get("telefone_1"),
+                whatsapp: None,
+                registration_status,
+                source: Some("bigquery".to_string()),
+                raw_metadata: None,
+            })
+        })
+        .collect()
 }
 
 /// Executes a parameterized Google BigQuery REST query with hard `maximumBytesBilled`
@@ -301,12 +457,7 @@ pub async fn search_bigquery(
     organization_id: &str,
     params: &BigQuerySearchParams,
 ) -> AppResult<Value> {
-    let project_id = config.bigquery_project_id.as_deref().ok_or_else(|| {
-        AppError::BadRequest("BIGQUERY_PROJECT_ID não configurado".to_string())
-    })?;
-    let token = config.bigquery_access_token.as_deref().ok_or_else(|| {
-        AppError::BadRequest("BIGQUERY_ACCESS_TOKEN não configurado".to_string())
-    })?;
+    let (project_id, token) = resolve_bigquery_auth(http, config).await?;
 
     let today = Utc::now().date_naive();
     let current_queries: i64 = sqlx::query_scalar(
@@ -368,7 +519,7 @@ pub async fn search_bigquery(
     });
 
     let url = format!("https://bigquery.googleapis.com/bigquery/v2/projects/{project_id}/queries");
-    let resp = http.post(&url).bearer_auth(token).json(&body).send().await?;
+    let resp = http.post(&url).bearer_auth(&token).json(&body).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -397,7 +548,37 @@ pub async fn search_bigquery(
     )
     .await?;
 
-    Ok(data)
+    let parsed = if params.dry_run {
+        Vec::new()
+    } else {
+        parse_bigquery_rows(&data)
+    };
+    let found = parsed.len();
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut saved_leads = Vec::new();
+
+    if !params.dry_run && params.save_leads {
+        for item in &parsed {
+            match upsert_lead(pool, organization_id, item).await {
+                Ok(lead) => {
+                    imported += 1;
+                    saved_leads.push(lead);
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+    }
+
+    Ok(json!({
+        "dry_run": params.dry_run,
+        "bytes_billed": bytes_billed,
+        "found": found,
+        "imported": imported,
+        "skipped": skipped,
+        "leads": saved_leads,
+        "raw_total_rows": data["totalRows"],
+    }))
 }
 
 #[derive(Debug, Clone, Serialize)]

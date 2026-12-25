@@ -32,6 +32,7 @@ pub struct Config {
     // Prospecting sources
     pub bigquery_project_id: Option<String>,
     pub bigquery_access_token: Option<String>,
+    pub bigquery_credentials_json: Option<String>,
     pub bigquery_max_bytes_billed: i64,
     pub bigquery_daily_query_limit: i64,
     pub brasilapi_base_url: String,
@@ -81,6 +82,7 @@ impl Config {
 
             bigquery_project_id: env_opt("BIGQUERY_PROJECT_ID"),
             bigquery_access_token: env_opt("BIGQUERY_ACCESS_TOKEN"),
+            bigquery_credentials_json: env_opt("BIGQUERY_CREDENTIALS_JSON"),
             // Hard cap: 100 MB per query by default (safe for free tier 1 TB/month)
             bigquery_max_bytes_billed: env_parse("BIGQUERY_MAX_BYTES_BILLED", 104_857_600),
             bigquery_daily_query_limit: env_parse("BIGQUERY_DAILY_QUERY_LIMIT", 50),

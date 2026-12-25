@@ -49,6 +49,8 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 subtle = "2"
+base64 = "0.22"
+jsonwebtoken = "9"
 
 # Import CSV & XLSX (pure Rust, ARM64/AMD64 friendly)
 csv = "1"
