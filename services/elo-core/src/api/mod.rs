@@ -64,6 +64,9 @@ pub fn build_router(state: AppState) -> Router {
             get(whatsapp_verify).post(whatsapp_inbound),
         )
         .route("/api/v1/webhooks/wuzapi", post(wuzapi_inbound))
+        .route("/api/v1/whatsapp/wuzapi/status", get(wuzapi_status))
+        .route("/api/v1/whatsapp/wuzapi/qr", post(wuzapi_qr))
+        .route("/api/v1/whatsapp/wuzapi/disconnect", post(wuzapi_disconnect))
         .with_state(state)
 }
 
@@ -943,4 +946,167 @@ async fn wuzapi_inbound(
     }
 
     Ok(Json(json!({ "ok": true, "provider": "wuzapi", "intent": intent })))
+}
+
+fn wuzapi_creds(config: &Config) -> Option<(&str, &str)> {
+    match (
+        config.wuzapi_base_url.as_deref(),
+        config.wuzapi_user_token.as_deref(),
+    ) {
+        (Some(base), Some(token)) if !base.is_empty() && !token.is_empty() => Some((base, token)),
+        _ => None,
+    }
+}
+
+async fn wuzapi_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let _org_id = authorize(&headers, &state.config)?;
+    let Some((base_url, token)) = wuzapi_creds(&state.config) else {
+        return Ok(Json(json!({
+            "ok": true,
+            "configured": false,
+            "connected": false,
+            "logged_in": false,
+            "error": "Defina WUZAPI_BASE_URL e WUZAPI_USER_TOKEN no ambiente."
+        })));
+    };
+
+    let url = format!("{}/session/status", base_url.trim_end_matches('/'));
+    let resp = state.http.get(&url).header("token", token).send().await;
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            let body: Value = r.json().await.unwrap_or_else(|_| json!({}));
+            let data = body.get("data").unwrap_or(&body);
+            let connected = data["connected"].as_bool().unwrap_or(false);
+            let logged_in = data["loggedIn"].as_bool().unwrap_or(false);
+            Ok(Json(json!({
+                "ok": true,
+                "configured": true,
+                "connected": connected,
+                "logged_in": logged_in
+            })))
+        }
+        Ok(r) => {
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            Ok(Json(json!({
+                "ok": true,
+                "configured": true,
+                "connected": false,
+                "logged_in": false,
+                "error": format!("WuzAPI HTTP {status}: {text}")
+            })))
+        }
+        Err(e) => Ok(Json(json!({
+            "ok": true,
+            "configured": true,
+            "connected": false,
+            "logged_in": false,
+            "error": format!("Falha ao conectar no WuzAPI: {e}")
+        }))),
+    }
+}
+
+async fn wuzapi_qr(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let _org_id = authorize(&headers, &state.config)?;
+    let Some((base_url, token)) = wuzapi_creds(&state.config) else {
+        return Err(AppError::BadRequest(
+            "Defina WUZAPI_BASE_URL e WUZAPI_USER_TOKEN no ambiente.".to_string(),
+        ));
+    };
+
+    let base = base_url.trim_end_matches('/');
+
+    // 1. Check if already logged in
+    if let Ok(r) = state
+        .http
+        .get(format!("{base}/session/status"))
+        .header("token", token)
+        .send()
+        .await
+    {
+        if r.status().is_success() {
+            let body: Value = r.json().await.unwrap_or_else(|_| json!({}));
+            let data = body.get("data").unwrap_or(&body);
+            if data["loggedIn"].as_bool() == Some(true) {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "connected": true,
+                    "logged_in": true,
+                    "qr_code": Value::Null
+                })));
+            }
+            // 2. Connect if not connected yet
+            if data["connected"].as_bool() != Some(true) {
+                let _ = state
+                    .http
+                    .post(format!("{base}/session/connect"))
+                    .header("token", token)
+                    .json(&json!({ "Subscribe": ["Message"], "Immediate": false }))
+                    .send()
+                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            }
+        }
+    }
+
+    // 3. Fetch QR code
+    let qr_resp = state
+        .http
+        .get(format!("{base}/session/qr"))
+        .header("token", token)
+        .send()
+        .await?;
+
+    if !qr_resp.status().is_success() {
+        let status = qr_resp.status();
+        let text = qr_resp.text().await.unwrap_or_default();
+        return Err(AppError::internal(format!(
+            "WuzAPI /session/qr retornou HTTP {status}: {text}"
+        )));
+    }
+
+    let body: Value = qr_resp.json().await.unwrap_or_else(|_| json!({}));
+    let data = body.get("data").unwrap_or(&body);
+    let qr_code = data["QRCode"]
+        .as_str()
+        .or_else(|| data["qr"].as_str())
+        .or_else(|| body["QRCode"].as_str())
+        .filter(|s| !s.is_empty());
+
+    Ok(Json(json!({
+        "ok": true,
+        "connected": true,
+        "logged_in": false,
+        "qr_code": qr_code
+    })))
+}
+
+async fn wuzapi_disconnect(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<Value>> {
+    let _org_id = authorize(&headers, &state.config)?;
+    let Some((base_url, token)) = wuzapi_creds(&state.config) else {
+        return Err(AppError::BadRequest(
+            "Defina WUZAPI_BASE_URL e WUZAPI_USER_TOKEN no ambiente.".to_string(),
+        ));
+    };
+
+    let url = format!("{}/session/disconnect", base_url.trim_end_matches('/'));
+    let resp = state.http.post(&url).header("token", token).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::internal(format!(
+            "WuzAPI /session/disconnect retornou HTTP {status}: {text}"
+        )));
+    }
+
+    Ok(Json(json!({ "ok": true, "disconnected": true })))
 }

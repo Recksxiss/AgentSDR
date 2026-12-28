@@ -38,6 +38,7 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { WuzapiPanel } from "./WuzapiPanel";
 
 // ---------------------------------------------------------------------------
 // Constants & styles
@@ -793,6 +794,7 @@ function OverviewTab({
 
   return (
     <div className="space-y-5">
+      <WuzapiPanel />
       <Card
         title="Status do Elo Core"
         description="Conexão com o motor Rust e modo de operação do agente."

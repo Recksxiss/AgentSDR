@@ -73,6 +73,8 @@ const ROUTE_RULES: readonly RouteRule[] = [
   { pattern: /^messages\/draft$/, methods: methods("POST") },
   { pattern: /^messages\/send$/, methods: methods("POST") },
   { pattern: /^followups$/, methods: methods("GET", "POST") },
+  { pattern: /^whatsapp\/wuzapi\/status$/, methods: methods("GET") },
+  { pattern: /^whatsapp\/wuzapi\/(qr|disconnect)$/, methods: methods("POST") },
 ];
 
 function errorResponse(status: number, code: string, message: string): NextResponse {
