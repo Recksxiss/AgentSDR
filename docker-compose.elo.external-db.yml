@@ -54,10 +54,12 @@ services:
       BRASILAPI_BASE_URL: ${BRASILAPI_BASE_URL:-https://brasilapi.com.br/api}
       CNPJ_PUBLIC_BASE_URL: ${CNPJ_PUBLIC_BASE_URL:-}
 
-      # Comunicação
+      # Comunicação (Cloud API oficial OU WuzAPI Go leve)
       WHATSAPP_CLOUD_API_TOKEN: ${WHATSAPP_CLOUD_API_TOKEN:-}
       WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
       WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      WUZAPI_BASE_URL: "${WUZAPI_BASE_URL:-http://wuzapi:8080}"
+      WUZAPI_USER_TOKEN: "${WUZAPI_USER_TOKEN:-}"
       EMAIL_WEBHOOK_URL: ${EMAIL_WEBHOOK_URL:-}
       EMAIL_FROM: ${EMAIL_FROM:-}
       WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:-}
@@ -106,3 +108,22 @@ services:
         limits:
           cpus: "1.5"
           memory: 1G
+
+  # Gateway WhatsApp Web leve em Go (whatsmeow): ~20-50 MB RAM, ARM64/AMD64 nativo.
+  # Sem Chromium/Node. Configure WUZAPI_ADMIN_TOKEN e crie a sessão no painel/API.
+  wuzapi:
+    image: asternic/wuzapi:latest
+    restart: unless-stopped
+    environment:
+      WUZAPI_ADMIN_TOKEN: "${WUZAPI_ADMIN_TOKEN:-}"
+      TZ: "America/Sao_Paulo"
+    volumes:
+      - wuzapi-data:/app/dbdata
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 128M
+
+volumes:
+  wuzapi-data:

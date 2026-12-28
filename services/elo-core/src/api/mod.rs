@@ -63,6 +63,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/webhooks/whatsapp",
             get(whatsapp_verify).post(whatsapp_inbound),
         )
+        .route("/api/v1/webhooks/wuzapi", post(wuzapi_inbound))
         .with_state(state)
 }
 
@@ -864,4 +865,82 @@ async fn whatsapp_inbound(
     }
 
     Ok(Json(json!({ "ok": true, "intent": intent })))
+}
+
+/// Inbound webhook for lightweight Go/whatsmeow WuzAPI (`POST /api/v1/webhooks/wuzapi`).
+/// Supports both plain text and extendedTextMessage payloads.
+async fn wuzapi_inbound(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> AppResult<Json<Value>> {
+    let event = &payload["event"];
+    let info = &event["Info"];
+    let is_from_me = info["IsFromMe"].as_bool().unwrap_or(false);
+    if is_from_me {
+        return Ok(Json(json!({ "ok": true, "ignored": true, "reason": "from_me" })));
+    }
+
+    let raw_sender = info["Sender"]
+        .as_str()
+        .or_else(|| info["Chat"].as_str())
+        .unwrap_or("");
+    let from: String = raw_sender
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+
+    let msg = &event["Message"];
+    let text = msg["conversation"]
+        .as_str()
+        .or_else(|| msg["extendedTextMessage"]["text"].as_str())
+        .unwrap_or("")
+        .trim();
+    let msg_id = info["ID"].as_str();
+
+    if from.is_empty() || text.is_empty() {
+        return Ok(Json(json!({ "ok": true, "ignored": true })));
+    }
+
+    let intent = detect_intent(text);
+    let lead: Option<EloLead> = sqlx::query_as(
+        "SELECT * FROM elo_leads WHERE whatsapp = $1 OR phone = $1 ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&from)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    if let Some(lead) = lead {
+        let _ = insert_conversation(
+            &state.pool,
+            &lead.organization_id,
+            lead.id,
+            "inbound",
+            "whatsapp",
+            text,
+            "delivered",
+            msg_id,
+            msg_id,
+            None,
+            None,
+            None,
+            json!({ "provider": "wuzapi", "intent": intent }),
+        )
+        .await;
+
+        if intent["should_optout"].as_bool() == Some(true) {
+            let _ = record_optout(&state.pool, &lead.organization_id, lead.id, text).await;
+        } else if intent["should_escalate"].as_bool() == Some(true) {
+            let _ = sqlx::query(
+                "UPDATE elo_leads SET stage = 'hot', intent = 'meeting', updated_at = NOW() WHERE id = $1",
+            )
+            .bind(lead.id)
+            .execute(&state.pool)
+            .await;
+        }
+    }
+
+    Ok(Json(json!({ "ok": true, "provider": "wuzapi", "intent": intent })))
 }

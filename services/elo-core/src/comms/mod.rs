@@ -267,14 +267,6 @@ async fn dispatch_whatsapp_official(
     lead_id: Uuid,
     body: &str,
 ) -> AppResult<String> {
-    let token = config
-        .whatsapp_api_token
-        .as_deref()
-        .ok_or_else(|| AppError::BadRequest("WHATSAPP_CLOUD_API_TOKEN não configurado".to_string()))?;
-    let phone_id = config.whatsapp_phone_number_id.as_deref().ok_or_else(|| {
-        AppError::BadRequest("WHATSAPP_PHONE_NUMBER_ID não configurado".to_string())
-    })?;
-
     let dest: Option<(Option<String>, Option<String>)> =
         sqlx::query_as("SELECT whatsapp, phone FROM elo_leads WHERE id = $1 AND organization_id = $2")
             .bind(lead_id)
@@ -286,31 +278,74 @@ async fn dispatch_whatsapp_official(
         .and_then(|(w, p)| w.or(p))
         .ok_or_else(|| AppError::BadRequest("lead sem telefone/WhatsApp cadastrado".to_string()))?;
 
-    let url = format!("https://graph.facebook.com/v21.0/{phone_id}/messages");
-    let resp = http
-        .post(&url)
-        .bearer_auth(token)
-        .json(&json!({
-            "messaging_product": "whatsapp",
-            "to": to,
-            "type": "text",
-            "text": { "body": body }
-        }))
-        .send()
-        .await?;
+    // 1. Official Meta WhatsApp Cloud API (preferred when configured)
+    if let (Some(token), Some(phone_id)) = (
+        config.whatsapp_api_token.as_deref(),
+        config.whatsapp_phone_number_id.as_deref(),
+    ) {
+        let url = format!("https://graph.facebook.com/v21.0/{phone_id}/messages");
+        let resp = http
+            .post(&url)
+            .bearer_auth(token)
+            .json(&json!({
+                "messaging_product": "whatsapp",
+                "to": to,
+                "type": "text",
+                "text": { "body": body }
+            }))
+            .send()
+            .await?;
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::internal(format!(
-            "WhatsApp Cloud API falhou ({status}): {text}"
-        )));
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AppError::internal(format!(
+                "WhatsApp Cloud API falhou ({status}): {text}"
+            )));
+        }
+        let json: Value = resp.json().await?;
+        return Ok(json["messages"][0]["id"]
+            .as_str()
+            .unwrap_or("wa-sent")
+            .to_string());
     }
-    let json: Value = resp.json().await?;
-    Ok(json["messages"][0]["id"]
-        .as_str()
-        .unwrap_or("wa-sent")
-        .to_string())
+
+    // 2. Lightweight self-hosted WuzAPI (Go / whatsmeow, ~20-50 MB RAM, ARM64)
+    if let (Some(base_url), Some(user_token)) = (
+        config.wuzapi_base_url.as_deref(),
+        config.wuzapi_user_token.as_deref(),
+    ) {
+        let url = format!("{}/chat/send/text", base_url.trim_end_matches('/'));
+        let digits: String = to.chars().filter(|c| c.is_ascii_digit()).collect();
+        let resp = http
+            .post(&url)
+            .header("token", user_token)
+            .json(&json!({
+                "Phone": digits,
+                "Body": body
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(AppError::internal(format!(
+                "WuzAPI falhou ({status}): {text}"
+            )));
+        }
+        let json: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        return Ok(json["data"]["Id"]
+            .as_str()
+            .or_else(|| json["id"].as_str())
+            .unwrap_or("wuzapi-sent")
+            .to_string());
+    }
+
+    Err(AppError::BadRequest(
+        "WhatsApp não configurado: defina WHATSAPP_CLOUD_API_TOKEN+WHATSAPP_PHONE_NUMBER_ID ou WUZAPI_BASE_URL+WUZAPI_USER_TOKEN"
+            .to_string(),
+    ))
 }
 
 async fn dispatch_email_webhook(
