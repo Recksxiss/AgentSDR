@@ -4,6 +4,11 @@
 FROM rust:alpine AS builder
 WORKDIR /app
 
+# Mitiga stack overflow do rustc/LLVM no musl (SIGSEGV em builds release com LTO)
+# e limita a concorrência para reduzir o pico de RAM do build.
+ENV RUST_MIN_STACK=33554432 \
+    CARGO_BUILD_JOBS=2
+
 RUN apk add --no-cache musl-dev build-base perl pkgconfig
 
 # Cache dependencies first
